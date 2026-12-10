@@ -31,6 +31,28 @@ Pods register with a pod id, then exchange `offer`, `answer`, `ice-candidate` an
 sender's registered id), `sourceVerified` and, if the sender included `from`, a
 `from` it sets itself. It never interprets the payload.
 
+**Rooms (`/signal/<room>`)**
+
+Beside the pod-id protocol, `ws(s)://<host>/signal/<room>` is a room relay: every
+**text** message a member sends goes verbatim to every other member of the room,
+and nothing else happens. There is no registration, no pod id and no peer list; the
+server doesn't parse, log or store messages, and a room exists only while it has
+members (a late joiner gets nothing from before). Clients name the room from a
+secret they share and encrypt end to end, so the server sees an opaque room id,
+ciphertext sizes and timing. It is wire-compatible with the peer-link relay of an
+in-browser container app, whose share codes work through any deployment of this server.
+
+- A room name is `[A-Za-z0-9_-]{6,64}`, else 404. `ORIGINS` applies (403); unset,
+  any page may use it. A plain request is answered 426.
+- Limits: 64 KiB per message (larger closes 1009; binary closes 1003), 16 members
+  per room, 1024 rooms, 30 messages a second per socket with a burst of 60 (closes
+  1008), 120 new sockets a minute and 32 sockets in 8 distinct rooms per client
+  address (429), a receiver with more than 1 MiB unsent skipped for that message,
+  a 30 s ping sweep, and a 10-minute idle close (1001). `TRUST_PROXY` applies to
+  the client address. `createServer({ rooms: { ... } })` overrides a limit.
+- `SIGNAL_ROOMS=off` turns it off; `/signal/...` is then the pod-id protocol, as
+  every path was before.
+
 **Modes (`AUTH_MODE`)**
 
 - `open` (default): any pod id is accepted. Nothing proves who a client is, so

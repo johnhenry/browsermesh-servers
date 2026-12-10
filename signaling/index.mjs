@@ -71,6 +71,12 @@
  *                           headers, so any non-browser client can claim it) have TURN credentials (default off)
  *   ICE_RATE_LIMIT_PER_MINUTE — /ice-servers requests per client address (default 30)
  *   TRUST_PROXY           — set to 1 behind a proxy that sets Fly-Client-IP / X-Forwarded-For
+ *   SIGNAL_ROOMS          — 'off' (or 0, false, no) turns off the room relay at /signal/<room> (default on; see rooms.mjs)
+ *
+ * Room relay (rooms.mjs): `ws(s)://<host>/signal/<room>` beside the pod-id protocol. Clients that share a
+ * secret meet in a room named from it and encrypt end to end; the server forwards every text message to the
+ * other members of the room and learns no pod id. ORIGINS and TRUST_PROXY apply to it as well; its other
+ * limits are its own (rooms.mjs).
  */
 
 import http from 'node:http'
@@ -80,6 +86,7 @@ import { WebSocketServer } from 'ws'
 import { getIceServers, assertIceConfig, turnCredentialsConfigured } from './stun-turn.mjs'
 import { RateLimiter, safeEqual, clientIp, envFlag } from './limits.mjs'
 import { PROTOCOL_VERSION, REGISTER_PURPOSE, verifyRegistration } from './auth.mjs'
+import { createRoomRelay, isRoomPath } from './rooms.mjs'
 
 // ─── Helpers ──────────────────────────────────────────────────────────
 
@@ -189,6 +196,12 @@ export function createServer(opts = {}) {
   const maxConnectionsPerPod = parseMaxConnectionsPerPod(env.MAX_CONNECTIONS_PER_POD)
   const iceSameOriginTurn = envFlag(env.ICE_ALLOW_SAME_ORIGIN_TURN)
   const turnConfigured = turnCredentialsConfigured(env)
+  const roomsOff = opts.rooms === false || (typeof env.SIGNAL_ROOMS === 'string' && /^(0|false|no|off)$/i.test(env.SIGNAL_ROOMS.trim()))
+  const roomRelay = roomsOff ? null : createRoomRelay({
+    ...(typeof opts.rooms === 'object' && opts.rooms ? opts.rooms : {}),
+    originAllowed: (origin) => originAllowed(origin, allowedOrigins),
+    trustProxy,
+  })
   // Time-limited TURN credentials are only handed to a caller that holds the
   // token (or, if the operator says so explicitly, to a same-origin caller),
   // so with TURN configured one of the two must exist.
@@ -277,6 +290,12 @@ export function createServer(opts = {}) {
       return res.end(JSON.stringify({ status: 'ok', peers: peers.size }))
     }
 
+    // /signal/<room> only speaks WebSocket: a plain request is told so rather than 404.
+    if (roomRelay && isRoomPath(pathname)) {
+      res.writeHead(426, { ...corsHeaders(req), 'Content-Type': 'text/plain; charset=utf-8', Connection: 'Upgrade', Upgrade: 'websocket' })
+      return res.end('Upgrade Required: /signal/<room> is a WebSocket room relay\n')
+    }
+
     if (req.method === 'GET' && pathname === '/ice-servers') {
       headers['Cache-Control'] = 'no-store'
 
@@ -320,7 +339,13 @@ export function createServer(opts = {}) {
 
   // maxPayload is enforced by ws on the frame header, before any of the
   // message is buffered or parsed.
-  const wss = new WebSocketServer({ server, maxPayload: MAX_MESSAGE_BYTES })
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES })
+
+  // /signal/<room> goes to the room relay; every other upgrade is the pod-id protocol, as before.
+  server.on('upgrade', (req, socket, head) => {
+    if (roomRelay && roomRelay.upgrade(req, socket, head)) return
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req))
+  })
 
   /**
    * Send to a peer; a receiver that has fallen too far behind is dropped
@@ -648,6 +673,7 @@ export function createServer(opts = {}) {
         ws.terminate()
       }
       peers.clear()
+      roomRelay?.close()
 
       wss.close(() => {
         server.close(() => resolve())
@@ -655,7 +681,7 @@ export function createServer(opts = {}) {
     })
   }
 
-  return { server, wss, get peerCount() { return peers.size }, listPeers: () => [...peers.keys()], listen, close }
+  return { server, wss, rooms: roomRelay, get peerCount() { return peers.size }, listPeers: () => [...peers.keys()], listen, close }
 }
 
 // ─── Direct execution ────────────────────────────────────────────────
