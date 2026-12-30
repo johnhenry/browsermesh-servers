@@ -710,3 +710,87 @@ describe('real SignalingClient (browsermesh-core) against this real server', () 
     bob.disconnect()
   })
 })
+
+describe('peer-gone: who is told that a connection has closed', () => {
+  let instance
+  let port
+  let time
+
+  const start = async (opts = {}) => {
+    time = 1_000_000
+    instance = createServer({ port: 0, now: () => time, ...opts })
+    port = await instance.listen(0, '127.0.0.1')
+  }
+  afterEach(() => instance.close())
+
+  const join = async (podId) => {
+    const pod = await connect(port)
+    send(pod.ws, { type: 'register', podId })
+    await waitForMessages(pod.messages, 1)
+    pod.of = (type) => pod.messages.filter((m) => m.type === type)
+    pod.tell = async (other, target, n) => {
+      send(pod.ws, { type: 'signal', target, n, sourceSession: 'made up' })
+      await until(() => other.messages.some((m) => m.n === n), `message ${n}`)
+      return other.messages.find((m) => m.n === n)
+    }
+    return pod
+  }
+  const until = async (check, what) => {
+    for (const end = Date.now() + 2000; !check();) {
+      if (Date.now() > end) throw new Error(`timeout waiting for ${what}`)
+      await new Promise((r) => setTimeout(r, 10))
+    }
+  }
+  const closed = async (pod, podId) => {
+    pod.ws.close()
+    await until(() => !instance.listPeers().includes(podId), `${podId} to leave`)
+    await new Promise((r) => setTimeout(r, 50))
+  }
+
+  for (const peerDiscovery of ['all', 'none']) {
+    it(`those that it exchanged messages with, by the session of its messages (PEER_DISCOVERY=${peerDiscovery})`, async () => {
+      await start({ env: { PEER_DISCOVERY: peerDiscovery } })
+      const [a, b, c, d, e] = [await join('a'), await join('b'), await join('c'), await join('d'), await join('e')]
+      const { sourceSession } = await a.tell(b, 'b', 1)
+      await b.tell(a, 'a', 2)
+      await a.tell(c, 'c', 3) // c never wrote to a
+      await d.tell(a, 'a', 4) // a never wrote to d
+      assert.match(sourceSession, /^[\w-]{16}$/)
+      assert.notEqual((await b.tell(a, 'a', 5)).sourceSession, sourceSession)
+      await closed(a, 'a')
+      assert.deepEqual(b.of('peer-gone'), [{ type: 'peer-gone', podId: 'a', session: sourceSession }])
+      for (const other of [c, d, e]) assert.deepEqual(other.of('peer-gone'), [])
+      const again = await join('a')
+      assert.notEqual((await again.tell(b, 'b', 6)).sourceSession, sourceSession, 'a new page is another session')
+      for (const pod of [b, c, d, e, again]) pod.ws.close()
+    })
+  }
+
+  it('not when it was more than a minute ago', async () => {
+    await start()
+    const [a, b] = [await join('a'), await join('b')]
+    await a.tell(b, 'b', 1)
+    await b.tell(a, 'a', 2)
+    time += 61_000
+    await b.tell(a, 'a', 3) // one way does not count
+    await closed(a, 'a')
+    assert.deepEqual(b.of('peer-gone'), [])
+    b.ws.close()
+  })
+
+  it('many strangers do not push out a pod that it talks to', async () => {
+    await start()
+    const [a, b] = [await join('a'), await join('b')]
+    await a.tell(b, 'b', 1)
+    await b.tell(a, 'a', 2)
+    const strangers = []
+    for (let i = 0; i < 70; i += 1) {
+      const stranger = await join(`s${i}`)
+      await stranger.tell(a, 'a', 100 + i)
+      strangers.push(stranger)
+    }
+    await closed(a, 'a')
+    assert.equal(b.of('peer-gone').length, 1)
+    for (const pod of [b, ...strangers]) pod.ws.close()
+  })
+})

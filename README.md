@@ -28,8 +28,18 @@ it); the per-server notes below say only what these processes themselves do.
 
 Pods register with a pod id, then exchange `offer`, `answer`, `ice-candidate` and
 `signal` messages through the server, which forwards them with `source` (the
-sender's registered id), `sourceVerified` and, if the sender included `from`, a
-`from` it sets itself. It never interprets the payload.
+sender's registered id), `sourceVerified`, `sourceSession` (a random id of the
+sender's connection, so another one after a page was reloaded) and, if the sender
+included `from`, a `from` it sets itself. It never interprets the payload.
+
+When a connection closes, the pods that exchanged messages with it lately are told
+`{ type: 'peer-gone', podId, session }`; `session` is the `sourceSession` that its
+messages had. Lately means that it wrote to them and they to it within the last
+minute, so nobody is told about a pod that has never written to them. It holds for
+at most 64 pods per connection. It is a hint: the page may only have lost its
+connection to this server, so a client must not end an open WebRTC connection
+because of it. A client can use it to answer the next offer of that pod without
+waiting for the one before. Clients that do not know the message ignore it.
 
 **Rooms (`/signal/<room>`)**
 
@@ -95,7 +105,8 @@ in-browser container app, whose share codes work through any deployment of this 
   against the per-address and global limits and has its own message rate limit.
   An unknown `AUTH_MODE` is an error, not open mode.
 
-`PEER_DISCOVERY=none` stops the peer list and join/leave events (default `all`).
+`PEER_DISCOVERY=none` stops the peer list and join/leave events (default `all`),
+but not `peer-gone`.
 The published `SignalingClient` does not speak protocol 2 yet.
 
 **HTTP**
