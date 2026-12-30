@@ -864,7 +864,8 @@ describe('open mode: a page that is reloaded (OPEN_MODE_HANDOVER_MS)', () => {
     const { port, peer, old } = await start({ OPEN_MODE_HANDOVER_MS: '0' })
     // The server closes the connection; the client does not answer the close frame and goes on sending.
     old.ws._receiver.removeAllListeners('conclude')
-    [...instance.wss.clients][1].close(4408, 'idle timeout')
+    const [, oldOnServer] = instance.wss.clients
+    oldOnServer.close(4408, 'idle timeout')
     await sleep(50)
     const page = await Client.connect(port)
     page.send({ type: 'register', podId: 'page' })
