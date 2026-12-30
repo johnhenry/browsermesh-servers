@@ -88,7 +88,10 @@ in-browser container app, whose share codes work through any deployment of this 
   mode is different: a second connection for an id waits up to
   `OPEN_MODE_HANDOVER_MS` for the first to close (a page that is reloaded can be
   back before its old connection is gone), and is then refused with `4409` /
-  `podId already registered`; the first stays. Every connection counts
+  `podId already registered`; the first stays. In both modes a connection gives
+  its id up, and `peer-left` is sent, as soon as the closing handshake is done;
+  the end of the TCP connection can come seconds later behind a proxy (5 s on
+  Fly), and until then it still counts against the limits. Every connection counts
   against the per-address and global limits and has its own message rate limit.
   An unknown `AUTH_MODE` is an error, not open mode.
 

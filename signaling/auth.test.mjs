@@ -12,6 +12,8 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, webcrypto } from 'node:crypto'
+import net from 'node:net'
+import { once } from 'node:events'
 import WebSocket from 'ws'
 import { PodIdentity } from '@johnhenry/browsermesh-primitives'
 import { createServer } from './index.mjs'
@@ -650,6 +652,39 @@ describe('open mode: one connection per pod id, as before', () => {
   })
 })
 
+/**
+ * A TCP proxy that treats the end of a connection as Fly's does (measured on the live server): bytes and a client
+ * that ends first pass at once, but when the server ends first, the end is passed on, in both directions, only
+ * after `holdMs`.
+ */
+async function delayingProxy(target, holdMs) {
+  const sockets = new Set()
+  const proxy = net.createServer({ allowHalfOpen: true }, (client) => {
+    const upstream = net.connect({ port: target, host: '127.0.0.1', allowHalfOpen: true })
+    let held = false
+    for (const s of [client, upstream]) {
+      sockets.add(s)
+      s.on('error', () => {})
+      s.on('close', () => { sockets.delete(s); if (!held) { client.destroy(); upstream.destroy() } })
+    }
+    client.on('data', (d) => upstream.write(d))
+    upstream.on('data', (d) => client.write(d))
+    client.on('end', () => { if (!held) upstream.end() })
+    upstream.on('end', () => {
+      held = true
+      setTimeout(() => { client.destroy(); upstream.destroy() }, holdMs).unref()
+    })
+  })
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  return {
+    port: proxy.address().port,
+    close() { for (const s of sockets) s.destroy(); return new Promise((resolve) => proxy.close(resolve)) },
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
 describe('open mode: a page that is reloaded (OPEN_MODE_HANDOVER_MS)', () => {
   let instance
   afterEach(async () => { await instance?.close(); instance = null })
@@ -719,6 +754,128 @@ describe('open mode: a page that is reloaded (OPEN_MODE_HANDOVER_MS)', () => {
     page.send({ type: 'register', podId: 'page' })
     for (let i = 0; i < 6; i++) page.send({ type: 'offer', target: 'peer', pad: 'x'.repeat(60_000) })
     assert.equal(await page.closed, 4429)
+  })
+
+  describe('behind a proxy that holds back the end of the TCP connection', () => {
+    const HOLD = 3000
+    let proxy
+    afterEach(async () => { await proxy?.close(); proxy = null })
+
+    const startBehindProxy = async (env) => {
+      const { port, peer, old } = await start(env)
+      proxy = await delayingProxy(port, HOLD)
+      old.close()
+      await old.closed
+      await peer.type('peer-left')
+      peer.messages.length = 0
+      const page = await Client.connect(proxy.port)
+      page.send({ type: 'register', podId: 'page' })
+      await page.type('registered')
+      return { peer, page }
+    }
+    const presence = (peer) => peer.messages.filter(m => m.podId === 'page').map(m => m.type)
+
+    it('a clean close of the old connection lets the waiting one in; peer-left and the limits are handled once', async () => {
+      const { peer, page: old } = await startBehindProxy({ MAX_CONNECTIONS_PER_IP: '3' })
+      const page = await Client.connect(proxy.port)
+      page.send({ type: 'register', podId: 'page' })
+      await sleep(100)
+      assert.deepEqual(page.messages, [])
+      const from = Date.now()
+      old.close()
+      await page.type('registered')
+      assert.ok(Date.now() - from < 500)
+      assert.equal(old.closeCode, undefined, 'the proxy still holds the old connection')
+      assert.deepEqual(presence(peer), ['peer-joined', 'peer-left', 'peer-joined'])
+
+      // The old connection still counts against the limit until it has really ended, and then no more.
+      const refused = await Client.connect(proxy.port)
+      assert.equal((await refused.type('error')).message, 'too many connections from this address')
+      await old.closed
+      await sleep(50)
+      assert.deepEqual(presence(peer), ['peer-joined', 'peer-left', 'peer-joined'])
+      peer.send({ type: 'offer', target: 'page', n: 1 })
+      await page.type('offer')
+      const third = await Client.connect(proxy.port)
+      third.send({ type: 'register', podId: 'third' })
+      await third.type('registered')
+      const fourth = await Client.connect(proxy.port)
+      assert.equal((await fourth.type('error')).message, 'too many connections from this address')
+    })
+
+    it('a page that comes back after its clean close is registered, also with OPEN_MODE_HANDOVER_MS=0', async () => {
+      const { peer, page: old } = await startBehindProxy({ OPEN_MODE_HANDOVER_MS: '0' })
+      old.close()
+      await sleep(100)
+      assert.deepEqual(presence(peer), ['peer-joined', 'peer-left'])
+      assert.deepEqual(instance.listPeers(), ['peer'])
+      const page = await Client.connect(proxy.port)
+      page.send({ type: 'register', podId: 'page' })
+      await page.type('registered')
+      assert.equal(old.closeCode, undefined, 'the proxy still holds the old connection')
+    })
+
+    it('a connection that is only slow keeps its id', async () => {
+      const { page: old } = await startBehindProxy({ OPEN_MODE_HANDOVER_MS: '300' })
+      const page = await Client.connect(proxy.port)
+      page.send({ type: 'register', podId: 'page' })
+      assert.equal((await page.type('error')).message, 'podId already registered')
+      old.send({ type: 'ping' })
+      await old.type('pong')
+    })
+  })
+
+  it('after two quick reloads the last page gets the id, although the one before it was first in line (#28)', async () => {
+    const { port, peer, old } = await start()
+    const second = await Client.connect(port)
+    second.send({ type: 'register', podId: 'page' })
+    await sleep(50)
+    const third = await Client.connect(port)
+    third.send({ type: 'register', podId: 'page' })
+    await sleep(50)
+    old.close()
+    await second.type('registered')
+    await sleep(50)
+    assert.deepEqual(third.messages, [])
+    second.close()
+    await third.type('registered')
+    await sleep(50)
+    assert.deepEqual(peer.messages.filter(m => m.podId === 'page').map(m => m.type),
+      ['peer-joined', 'peer-left', 'peer-joined', 'peer-left', 'peer-joined'])
+  })
+
+  it('waiting for a second holder does not make the wait longer', async () => {
+    const { port, old } = await start({ OPEN_MODE_HANDOVER_MS: '600' })
+    const second = await Client.connect(port)
+    second.send({ type: 'register', podId: 'page' })
+    await sleep(50)
+    const third = await Client.connect(port)
+    const from = Date.now()
+    third.send({ type: 'register', podId: 'page' })
+    await sleep(350)
+    old.close()
+    await second.type('registered')
+    assert.equal((await third.type('error')).message, 'podId already registered')
+    const waited = Date.now() - from
+    assert.ok(waited >= 550 && waited < 900, `waited ${waited} ms`)
+  })
+
+  it('an id is taken from a connection the server itself is closing, and what that one still sends is not handled', async () => {
+    const { port, peer, old } = await start({ OPEN_MODE_HANDOVER_MS: '0' })
+    // The server closes the connection; the client does not answer the close frame and goes on sending.
+    old.ws._receiver.removeAllListeners('conclude')
+    const [, oldOnServer] = instance.wss.clients
+    oldOnServer.close(4408, 'idle timeout')
+    await sleep(50)
+    const page = await Client.connect(port)
+    page.send({ type: 'register', podId: 'page' })
+    await page.type('registered')
+    old.send({ type: 'offer', target: 'peer', n: 'stale' })
+    page.send({ type: 'offer', target: 'peer', n: 'new' })
+    await peer.waitFor(m => m.n === 'new')
+    await sleep(50)
+    assert.deepEqual(peer.messages.filter(m => m.n).map(m => m.n), ['new'])
+    old.ws.terminate()
   })
 
   it('0 refuses at once; anything that is not a whole number from 0 to 5000 is an error', async () => {

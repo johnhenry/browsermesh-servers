@@ -31,6 +31,7 @@
  *   6. Server forwards to target with `source`, `from` and `sourceVerified`
  *      set by the server (whatever the sender put there is overwritten)
  *   7. When a pod's last connection closes, server tells the others { type: 'peer-left', podId }
+ *      (as soon as the closing handshake is done, not only when the TCP connection has ended)
  *
  * HTTP endpoints:
  *   GET /health      → { status: 'ok', peers: N }
@@ -61,7 +62,8 @@
  *                           { type: 'error', code: 'replaced', reconnect: false } and closed 4409
  *                           'replaced' (open mode: a second connection for an id is refused)
  *   OPEN_MODE_HANDOVER_MS — open mode: how long a registration for an id that is taken waits for the
- *                           connection that holds it to close, before it is refused (default 1000, 0 = refuse at once)
+ *                           connection that holds it to close, before it is refused (default 1000, 0 = refuse at once).
+ *                           An id whose connection is already closing is given out without a wait
  *   MAX_CONNECTIONS_PER_IP — max concurrent connections per client address (default 100)
  *   MAX_CONNECTS_PER_MINUTE_PER_IP — new connections per client address per minute (default 120)
  *   MAX_MESSAGES_PER_MINUTE — per-connection message limit (default 300)
@@ -466,15 +468,39 @@ export function createServer(opts = {}) {
       ws.close(closeCode, code)
     }
 
-    /**
-     * Open mode: a page that is reloaded connects again, and its new connection can be faster than the close of the old one.
-     * Give that close a moment to arrive. A connection that stays open keeps its id.
-     */
-    async function waitForHandover(msg, holder) {
-      held = { by: msg, list: [], bytes: 0 }
-      let timer
-      await Promise.race([holder.gone, ws.gone, new Promise((resolve) => { timer = setTimeout(resolve, handoverMs) })])
-      clearTimeout(timer)
+    // This connection gives its pod id free, once: when it closes, or earlier when the closing handshake is done or
+    // a new connection wants the id of one that is closing. Whoever waits for `ws.gone` finds the id free.
+    let left = false
+    let resolveGone
+    ws.gone = new Promise((resolve) => { resolveGone = resolve })
+    ws.leave = () => {
+      if (left) return
+      left = true
+      // A connection that was replaced is already gone from the list. The pod
+      // is released when its last connection is.
+      const conns = peers.get(podId)
+      const i = conns ? conns.indexOf(ws) : -1
+      if (i >= 0) {
+        conns.splice(i, 1)
+        if (conns.length === 0) {
+          peers.delete(podId)
+
+          // Notify remaining peers
+          broadcast({ type: 'peer-left', podId })
+        }
+      }
+      resolveGone()
+    }
+    // `ws` ends its side of the TCP connection when both close frames are through (or the client has ended its side):
+    // nothing can come from this client any more. 'close' follows only when the client's side has ended too, and a
+    // proxy can hold that back (Fly's does, for 5 s).
+    req.socket.once('finish', ws.leave)
+
+    /** Open mode: the connection that holds an id. One that is closing gets no more messages, so it has to give the id free. */
+    function openHolder(id) {
+      const holder = peers.get(id)?.[0]
+      if (holder && holder.readyState !== 1) holder.leave()
+      return peers.get(id)?.[0]
     }
 
     async function register(msg) {
@@ -520,12 +546,23 @@ export function createServer(opts = {}) {
         if (ws.readyState !== 1) return // went away while verifying
       }
 
-      let existing = peers.get(msg.podId)
-      if (existing && !authenticated && handoverMs > 0) {
-        await waitForHandover(msg, existing[0])
+      // Open mode: a page that is reloaded connects again, and its new connection can be faster than the close of the
+      // old one. Give that close a moment to arrive. A connection that stays open keeps its id. If another waiting
+      // connection was faster, go on waiting for that one: of several quick reloads the last is the page that stays.
+      if (!authenticated && openHolder(msg.podId) && handoverMs > 0) {
+        held = { by: msg, list: [], bytes: 0 }
+        let timer
+        let over = false
+        const deadline = new Promise((resolve) => { timer = setTimeout(() => { over = true; resolve() }, handoverMs) })
+        let holder
+        // No await between the last look and taking the id below: only one of those that wait can find it free.
+        while ((holder = openHolder(msg.podId)) && !over && ws.readyState === 1) {
+          await Promise.race([holder.gone, ws.gone, deadline])
+        }
+        clearTimeout(timer)
         if (ws.readyState !== 1) return // went away, or ran out of time, while it waited
-        existing = peers.get(msg.podId)
       }
+      const existing = peers.get(msg.podId)
       if (existing) {
         if (!authenticated) {
           send(ws, { type: 'error', message: 'podId already registered' })
@@ -569,6 +606,7 @@ export function createServer(opts = {}) {
     }
 
     ws.on('message', async (raw) => {
+      if (left) return // the id is given free: nothing more is sent in its name
       if (held) {
         held.bytes += raw.length
         if (held.bytes > MAX_HELD_BYTES || held.list.length >= maxMessagesPerMinute) {
@@ -668,23 +706,8 @@ export function createServer(opts = {}) {
       const n = (connectionsByIp.get(ip) ?? 1) - 1
       if (n > 0) connectionsByIp.set(ip, n)
       else connectionsByIp.delete(ip)
-      // A connection that was replaced is already gone from the list. The pod
-      // is released when its last connection is.
-      const conns = peers.get(podId)
-      const i = conns ? conns.indexOf(ws) : -1
-      if (i >= 0) {
-        conns.splice(i, 1)
-        if (conns.length === 0) {
-          peers.delete(podId)
-
-          // Notify remaining peers
-          broadcast({ type: 'peer-left', podId })
-        }
-      }
+      ws.leave()
     })
-
-    // After the handler above: whoever waits for this finds the id free.
-    ws.gone = new Promise((resolve) => ws.once('close', resolve))
 
     ws.on('error', () => {
       // Let 'close' handle cleanup
