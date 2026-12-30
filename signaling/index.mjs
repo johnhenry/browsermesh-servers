@@ -60,6 +60,8 @@
  *                           default 2); one more replaces the oldest, which is sent
  *                           { type: 'error', code: 'replaced', reconnect: false } and closed 4409
  *                           'replaced' (open mode: a second connection for an id is refused)
+ *   OPEN_MODE_HANDOVER_MS — open mode: how long a registration for an id that is taken waits for the
+ *                           connection that holds it to close, before it is refused (default 1000, 0 = refuse at once)
  *   MAX_CONNECTIONS_PER_IP — max concurrent connections per client address (default 100)
  *   MAX_CONNECTS_PER_MINUTE_PER_IP — new connections per client address per minute (default 120)
  *   MAX_MESSAGES_PER_MINUTE — per-connection message limit (default 300)
@@ -94,6 +96,10 @@ const MAX_MESSAGE_BYTES = 64 * 1024
 const PRE_REGISTRATION_MESSAGE_LIMIT = 8
 const DEFAULT_CONNECTIONS_PER_POD = 2
 const MAX_CONNECTIONS_PER_POD_LIMIT = 16
+const DEFAULT_HANDOVER_MS = 1000
+const MAX_HANDOVER_MS = 5000
+/** What a client may send while its registration waits; it is handled after that. */
+const MAX_HELD_BYTES = 4 * MAX_MESSAGE_BYTES
 
 /** Close code and `code` of the error sent to a connection pushed out by a newer one of the same pod. */
 const REPLACED_CLOSE_CODE = 4409
@@ -127,6 +133,16 @@ function parseMaxConnectionsPerPod(raw) {
   const n = Number(raw)
   if (String(raw).trim() === '' || !Number.isInteger(n) || n < 1 || n > MAX_CONNECTIONS_PER_POD_LIMIT) {
     throw new Error(`MAX_CONNECTIONS_PER_POD must be a whole number from 1 to ${MAX_CONNECTIONS_PER_POD_LIMIT} (got ${brief(raw)})`)
+  }
+  return n
+}
+
+/** OPEN_MODE_HANDOVER_MS: a whole number from 0 to 5000 (default 1000), or throw. */
+function parseHandoverMs(raw) {
+  if (raw === undefined) return DEFAULT_HANDOVER_MS
+  const n = Number(raw)
+  if (String(raw).trim() === '' || !Number.isInteger(n) || n < 0 || n > MAX_HANDOVER_MS) {
+    throw new Error(`OPEN_MODE_HANDOVER_MS must be a whole number from 0 to ${MAX_HANDOVER_MS} (got ${brief(raw)})`)
   }
   return n
 }
@@ -194,6 +210,7 @@ export function createServer(opts = {}) {
   const idleTimeoutMs = opts.idleTimeoutMs ?? (Number(env.IDLE_TIMEOUT_MS) || 0)
   const iceApiToken = env.ICE_API_TOKEN ?? null
   const maxConnectionsPerPod = parseMaxConnectionsPerPod(env.MAX_CONNECTIONS_PER_POD)
+  const handoverMs = parseHandoverMs(env.OPEN_MODE_HANDOVER_MS)
   const iceSameOriginTurn = envFlag(env.ICE_ALLOW_SAME_ORIGIN_TURN)
   const turnConfigured = turnCredentialsConfigured(env)
   const roomsOff = opts.rooms === false || (typeof env.SIGNAL_ROOMS === 'string' && /^(0|false|no|off)$/i.test(env.SIGNAL_ROOMS.trim()))
@@ -405,6 +422,8 @@ export function createServer(opts = {}) {
     let registered = false
     let podId = null
     let preRegistrationMessages = 0
+    /** While a registration waits: the message it came in, and those that came after it. @type {{ by: object, list: Buffer[], bytes: number }|null} */
+    let held = null
     const messageLimiter = new RateLimiter({ limit: maxMessagesPerMinute, windowMs: 60_000, maxKeys: 1, now })
 
     // Clients must register within 10 seconds
@@ -445,6 +464,17 @@ export function createServer(opts = {}) {
       clearTimeout(registrationTimeout)
       send(ws, { type: 'error', code, message, ...extra })
       ws.close(closeCode, code)
+    }
+
+    /**
+     * Open mode: a page that is reloaded connects again, and its new connection can be faster than the close of the old one.
+     * Give that close a moment to arrive. A connection that stays open keeps its id.
+     */
+    async function waitForHandover(msg, holder) {
+      held = { by: msg, list: [], bytes: 0 }
+      let timer
+      await Promise.race([holder.gone, ws.gone, new Promise((resolve) => { timer = setTimeout(resolve, handoverMs) })])
+      clearTimeout(timer)
     }
 
     async function register(msg) {
@@ -490,7 +520,12 @@ export function createServer(opts = {}) {
         if (ws.readyState !== 1) return // went away while verifying
       }
 
-      const existing = peers.get(msg.podId)
+      let existing = peers.get(msg.podId)
+      if (existing && !authenticated && handoverMs > 0) {
+        await waitForHandover(msg, existing[0])
+        if (ws.readyState !== 1) return // went away, or ran out of time, while it waited
+        existing = peers.get(msg.podId)
+      }
       if (existing) {
         if (!authenticated) {
           send(ws, { type: 'error', message: 'podId already registered' })
@@ -534,6 +569,18 @@ export function createServer(opts = {}) {
     }
 
     ws.on('message', async (raw) => {
+      if (held) {
+        held.bytes += raw.length
+        if (held.bytes > MAX_HELD_BYTES || held.list.length >= maxMessagesPerMinute) {
+          held.list = []
+          ws.close(4429, 'too many messages before registration')
+        } else held.list.push(raw)
+        return
+      }
+      await handle(raw)
+    })
+
+    async function handle(raw) {
       let msg
       try {
         msg = JSON.parse(raw.toString())
@@ -562,6 +609,10 @@ export function createServer(opts = {}) {
           // Never let a handler error escape: it would take the process down.
           send(ws, { type: 'error', message: 'registration failed' })
           ws.close(1011, 'internal error')
+        }
+        if (held?.by === msg) {
+          while (held.list.length && ws.readyState === 1) await handle(held.list.shift())
+          held = null
         }
         return
       }
@@ -608,7 +659,7 @@ export function createServer(opts = {}) {
       }
 
       send(ws, { type: 'error', message: `unknown message type: ${brief(msg.type)}` })
-    })
+    }
 
     ws.on('close', () => {
       clearInterval(heartbeat)
@@ -631,6 +682,9 @@ export function createServer(opts = {}) {
         }
       }
     })
+
+    // After the handler above: whoever waits for this finds the id free.
+    ws.gone = new Promise((resolve) => ws.once('close', resolve))
 
     ws.on('error', () => {
       // Let 'close' handle cleanup

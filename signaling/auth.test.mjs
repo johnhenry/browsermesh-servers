@@ -650,6 +650,90 @@ describe('open mode: one connection per pod id, as before', () => {
   })
 })
 
+describe('open mode: a page that is reloaded (OPEN_MODE_HANDOVER_MS)', () => {
+  let instance
+  afterEach(async () => { await instance?.close(); instance = null })
+
+  const start = async (env = {}) => {
+    instance = createServer({ port: 0, env })
+    const port = await instance.listen(0, '127.0.0.1')
+    const peer = await Client.connect(port)
+    peer.send({ type: 'register', podId: 'peer' })
+    await peer.type('registered')
+    const old = await Client.connect(port)
+    old.send({ type: 'register', podId: 'page' })
+    await old.type('registered')
+    return { port, peer, old }
+  }
+
+  it('the new connection gets the id when the old one closes, and what it sent meanwhile arrives in order', async () => {
+    const { port, peer, old } = await start()
+    const page = await Client.connect(port)
+    page.send({ type: 'register', podId: 'page' })
+    for (let n = 1; n <= 3; n++) page.send({ type: n === 1 ? 'offer' : 'ice-candidate', target: 'peer', n })
+    await new Promise((r) => setTimeout(r, 100))
+    assert.deepEqual(page.messages, [])
+    old.ws.close()
+    await page.type('registered')
+    await peer.waitFor(m => m.n === 3)
+    assert.deepEqual(peer.messages.filter(m => m.n).map(m => [m.n, m.source]), [[1, 'page'], [2, 'page'], [3, 'page']])
+    peer.send({ type: 'answer', target: 'page', n: 4 })
+    await page.waitFor(m => m.n === 4)
+    assert.equal(page.messages.some(m => m.type === 'error'), false)
+  })
+
+  it('of two that wait, one gets the id; an old connection that stays open keeps it', async () => {
+    const { port, old } = await start({ OPEN_MODE_HANDOVER_MS: '200' })
+    const both = [await Client.connect(port), await Client.connect(port)]
+    for (const c of both) c.send({ type: 'register', podId: 'page' })
+    await new Promise((r) => setTimeout(r, 50))
+    old.ws.close()
+    const answers = await Promise.all(both.map(c => c.waitFor(m => m.type === 'registered' || m.type === 'error')))
+    assert.deepEqual(answers.map(m => m.type).sort(), ['error', 'registered'])
+    const holder = both[answers.findIndex(m => m.type === 'registered')]
+    const late = await Client.connect(port)
+    late.send({ type: 'register', podId: 'page' })
+    assert.equal((await late.type('error')).message, 'podId already registered')
+    assert.equal(await late.closed, 4409)
+    holder.send({ type: 'ping' })
+    await holder.type('pong')
+  })
+
+  it('one that goes away while it waits does not get the id', async () => {
+    const { port, old } = await start()
+    const page = await Client.connect(port)
+    page.send({ type: 'register', podId: 'page' })
+    await new Promise((r) => setTimeout(r, 50))
+    page.ws.terminate()
+    await page.closed
+    await new Promise((r) => setTimeout(r, 50))
+    old.ws.close()
+    await old.closed
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(instance.listPeers(), ['peer'])
+  })
+
+  it('what a client may send while it waits is bounded', async () => {
+    const { port } = await start({ OPEN_MODE_HANDOVER_MS: '5000' })
+    const page = await Client.connect(port)
+    page.send({ type: 'register', podId: 'page' })
+    for (let i = 0; i < 6; i++) page.send({ type: 'offer', target: 'peer', pad: 'x'.repeat(60_000) })
+    assert.equal(await page.closed, 4429)
+  })
+
+  it('0 refuses at once; anything that is not a whole number from 0 to 5000 is an error', async () => {
+    const { port } = await start({ OPEN_MODE_HANDOVER_MS: '0' })
+    const page = await Client.connect(port)
+    const from = Date.now()
+    page.send({ type: 'register', podId: 'page' })
+    await page.type('error')
+    assert.ok(Date.now() - from < 500)
+    for (const bad of ['', '-1', '1.5', '5001', 'soon']) {
+      assert.throws(() => createServer({ port: 0, env: { OPEN_MODE_HANDOVER_MS: bad } }), /OPEN_MODE_HANDOVER_MS must be/)
+    }
+  })
+})
+
 describe('peer discovery', () => {
   let instance
   afterEach(async () => { await instance?.close() })
