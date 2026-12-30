@@ -165,12 +165,12 @@ function parsePublicOrigin(raw) {
 
 // ─── Signaling message types that get forwarded ──────────────────────
 
+const FORWARDABLE = new Set(['offer', 'answer', 'ice-candidate', 'signal'])
+
 /** Who is told that a connection has closed: the pods that it sent a message to and got one from, both within this time. */
 const EXCHANGED_MS = 60_000
 /** For how many pods a connection remembers that. */
 const MAX_EXCHANGES = 64
-
-const FORWARDABLE = new Set(['offer', 'answer', 'ice-candidate', 'signal'])
 
 // ─── Server factory ──────────────────────────────────────────────────
 
