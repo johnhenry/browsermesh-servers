@@ -28,10 +28,14 @@
  *      (PEER_DISCOVERY=none turns these, and peer-left, off)
  *   5. Client sends signaling messages:
  *        { type: 'offer'|'answer'|'ice-candidate'|'signal', target: '<podId>', ...payload }
- *   6. Server forwards to target with `source`, `from` and `sourceVerified`
- *      set by the server (whatever the sender put there is overwritten)
+ *   6. Server forwards to target with `source`, `from`, `sourceVerified` and `sourceSession`
+ *      set by the server (whatever the sender put there is overwritten). `sourceSession` is a
+ *      random id of the connection that the message came on: a page that was reloaded has another one
  *   7. When a pod's last connection closes, server tells the others { type: 'peer-left', podId }
  *      (as soon as the closing handshake is done, not only when the TCP connection has ended)
+ *   8. When any connection closes, the pods that exchanged messages with it in the last minute (both
+ *      ways) are told { type: 'peer-gone', podId, session }, also with PEER_DISCOVERY=none. The page may
+ *      live on and only have lost its connection to this server: it is a hint, and no more
  *
  * HTTP endpoints:
  *   GET /health      → { status: 'ok', peers: N }
@@ -162,6 +166,11 @@ function parsePublicOrigin(raw) {
 // ─── Signaling message types that get forwarded ──────────────────────
 
 const FORWARDABLE = new Set(['offer', 'answer', 'ice-candidate', 'signal'])
+
+/** Who is told that a connection has closed: the pods that it sent a message to and got one from, both within this time. */
+const EXCHANGED_MS = 60_000
+/** For how many pods a connection remembers that. */
+const MAX_EXCHANGES = 64
 
 // ─── Server factory ──────────────────────────────────────────────────
 
@@ -382,6 +391,18 @@ export function createServer(opts = {}) {
     return true
   }
 
+  /** @param {'sent'|'got'} way */
+  function noteExchange(ws, other, way) {
+    const { exchanges } = ws
+    const known = exchanges.get(other) ?? {}
+    exchanges.delete(other) // so that the latest are last
+    exchanges.set(other, { ...known, [way]: now() })
+    if (exchanges.size <= MAX_EXCHANGES) return
+    // First one that never got an answer, so that many strangers do not push out a pod that this one talks to.
+    const oneSided = exchanges.entries().find(([, { sent, got }]) => sent === undefined || got === undefined)?.[0]
+    exchanges.delete(oneSided ?? exchanges.keys().next().value)
+  }
+
   function broadcast(data, exclude) {
     if (!announcePeers) return
     for (const [, conns] of peers) {
@@ -471,6 +492,10 @@ export function createServer(opts = {}) {
     // This connection gives its pod id free, once: when it closes, or earlier when the closing handshake is done or
     // a new connection wants the id of one that is closing. Whoever waits for `ws.gone` finds the id free.
     let left = false
+    /** Random, so it says nothing but whether two messages came on the same connection. */
+    ws.session = randomBytes(12).toString('base64url')
+    /** By pod: when this connection last sent it a message, and last got one from it. @type {Map<string, { sent?: number, got?: number }>} */
+    ws.exchanges = new Map()
     let resolveGone
     ws.gone = new Promise((resolve) => { resolveGone = resolve })
     ws.leave = () => {
@@ -489,6 +514,13 @@ export function createServer(opts = {}) {
           broadcast({ type: 'peer-left', podId })
         }
       }
+      // Both ways: nobody learns when a pod goes that has never written to them.
+      const since = now() - EXCHANGED_MS
+      for (const [other, { sent, got }] of ws.exchanges) {
+        const partner = sent >= since && got >= since ? peers.get(other)?.at(-1) : null
+        if (partner && partner !== ws) sendToPeer(partner, { type: 'peer-gone', podId, session: ws.session })
+      }
+      ws.exchanges.clear()
       resolveGone()
     }
     // `ws` ends its side of the TCP connection when both close frames are through (or the client has ended its side):
@@ -504,6 +536,7 @@ export function createServer(opts = {}) {
     }
 
     async function register(msg) {
+      if (ws.readyState !== 1) return // closing, for example as it was refused: messages can still come until that is done
       if (typeof msg.podId !== 'string' || !msg.podId) {
         send(ws, { type: 'error', message: 'first message must be { type: "register", podId: string }' })
         return
@@ -682,10 +715,13 @@ export function createServer(opts = {}) {
         // Forward with source identification. The server decides who the
         // sender is and whether that was verified: whatever the sender put in
         // these fields is overwritten.
-        const forwarded = { ...payload, source: podId, sourceVerified: authenticated }
+        const forwarded = { ...payload, source: podId, sourceVerified: authenticated, sourceSession: ws.session }
         if (Object.hasOwn(payload, 'from')) forwarded.from = podId
         if (!sendToPeer(targetWs, forwarded)) {
           send(ws, { type: 'error', message: 'peer is not accepting messages', target: target.slice(0, 128) })
+        } else {
+          noteExchange(ws, target, 'sent')
+          noteExchange(targetWs, podId, 'got')
         }
         return
       }
