@@ -654,6 +654,33 @@ describe('signaling AUTH_MODE=open', () => {
 // rejected). This exercises the real published client against the
 // real server, no hand-shaped messages on either side.
 
+describe('a connection that is closing cannot register any more', () => {
+  let instance
+  afterEach(() => instance.close())
+
+  for (const [refused, podId, code] of [['a taken pod id', 'taken', 4409], ['an invalid pod id', 'x'.repeat(129), 4400]]) {
+    it(`after ${refused}, also with a free one`, async () => {
+      instance = createServer({ port: 0, env: { OPEN_MODE_HANDOVER_MS: '0' } })
+      const port = await instance.listen(0, '127.0.0.1')
+      const a = await connect(port)
+      send(a.ws, { type: 'register', podId: 'taken' })
+      await waitForMessages(a.messages, 2)
+      const b = await connect(port)
+      const closed = new Promise((resolve) => b.ws.on('close', resolve))
+      send(b.ws, { type: 'register', podId })
+      send(b.ws, { type: 'register', podId: 'free' }) // before the refusal has arrived
+      assert.equal(await closed, code)
+      assert.deepEqual(b.messages.map((m) => m.type), ['error'])
+      // An answer to this one comes after whatever the server sent about the other one.
+      send(a.ws, { type: 'ping' })
+      await waitForMessages(a.messages, 3)
+      assert.deepEqual(a.messages.map((m) => m.type), ['registered', 'peers', 'pong'], 'nobody was told of it')
+      assert.deepEqual(instance.listPeers(), ['taken'])
+      a.ws.close()
+    })
+  }
+})
+
 describe('real SignalingClient (browsermesh-core) against this real server', () => {
   let instance
   let port

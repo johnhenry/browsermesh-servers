@@ -536,6 +536,7 @@ export function createServer(opts = {}) {
     }
 
     async function register(msg) {
+      if (ws.readyState !== 1) return // closing, for example as it was refused: messages can still come until that is done
       if (typeof msg.podId !== 'string' || !msg.podId) {
         send(ws, { type: 'error', message: 'first message must be { type: "register", podId: string }' })
         return
